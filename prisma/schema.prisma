@@ -1,0 +1,199 @@
+// Contractor Marketplace — Prisma schema
+// Postgres for production; swap to postgresql for any hosted provider.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Enums ----------
+
+enum Role {
+  CLIENT
+  CONTRACTOR
+  ADMIN
+}
+
+enum JobStatus {
+  OPEN
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum QuoteStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+// ---------- Core ----------
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  // Nullable: a new OAuth user lands in our DB before they pick
+  // CLIENT vs CONTRACTOR on /onboarding. We don't auto-default to
+  // CLIENT anymore — silently mis-classifying a contractor is the bug
+  // /onboarding exists to fix.
+  role         Role?
+  suspended    Boolean  @default(false)
+  phone        String?  @unique
+  avatar       String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  contractorProfile ContractorProfile?
+
+  jobs         Job[]     @relation("ClientJobs")
+  quotes       Quote[]   @relation("ContractorQuotes")
+  payments     Payment[] @relation("ClientPayments")
+  reviewsGiven Review[]  @relation("AuthorReviews")
+  reviewsReceived Review[] @relation("TargetReviews")
+
+  // NextAuth
+  accounts Account[]
+  sessions Session[]
+}
+
+model ContractorProfile {
+  id         String  @id @default(cuid())
+  userId     String  @unique
+  user       User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  trade      String
+  bio        String?
+  hourlyRate Float?
+  location   String?
+  verified   Boolean @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+// ---------- Domain (stubbed; populated in Weeks 3–7) ----------
+
+model Job {
+  id          String    @id @default(cuid())
+  clientId    String
+  client      User      @relation("ClientJobs", fields: [clientId], references: [id], onDelete: Cascade)
+  title       String
+  description String
+  budget      Float
+  location    String
+  status      JobStatus @default(OPEN)
+  deadline    DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  quotes   Quote[]
+  payments Payment[]
+  reviews  Review[]
+}
+
+model Quote {
+  id            String      @id @default(cuid())
+  jobId         String
+  job           Job         @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  contractorId  String
+  contractor    User        @relation("ContractorQuotes", fields: [contractorId], references: [id], onDelete: Cascade)
+  amount        Float
+  message       String?
+  status        QuoteStatus @default(PENDING)
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  // One active quote per (job, contractor). The route also does a
+  // pre-check, but the unique index is the race-proof guard: two parallel
+  // posts from the same contractor can no longer produce two PENDING rows.
+  @@unique([jobId, contractorId])
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  jobId             String
+  job               Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  clientId          String
+  client            User          @relation("ClientPayments", fields: [clientId], references: [id], onDelete: Cascade)
+  phone             String
+  amount            Float
+  mpesaRef          String?
+  // Unique so the Daraja callback can use findUnique() and never
+  // accidentally settle the wrong row. Multiple NULLs allowed in Postgres.
+  checkoutRequestId String?       @unique
+  status            PaymentStatus @default(PENDING)
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  // Defense in depth against the STK-push race: at most one PENDING
+  // payment per job. Partial unique because a job can have one SUCCESS
+  // AND a historical FAILED row — only the in-flight one is constrained.
+  // Prisma 6 doesn't support `where:` in @@unique, so this index is added
+  // by raw SQL in prisma/migrations/<ts>_harden_uniqueness/migration.sql
+  // (CREATE UNIQUE INDEX ... WHERE status = 'PENDING').
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  jobId     String
+  job       Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User     @relation("AuthorReviews", fields: [authorId], references: [id], onDelete: Cascade)
+  targetId  String
+  target    User     @relation("TargetReviews", fields: [targetId], references: [id], onDelete: Cascade)
+  rating    Int
+  comment   String?
+  createdAt DateTime @default(now())
+
+  // One review per (job, author). The race is otherwise hard to stop
+  // because the route's $transaction doesn't actually serialize against
+  // a parallel transaction in Postgres default READ COMMITTED.
+  @@unique([jobId, authorId])
+}
+
+// ---------- NextAuth ----------
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
